@@ -20,7 +20,8 @@ all() ->
     [storage_size,
      drop,
      end_span,
-     failed_attribute_and_end_span].
+     failed_attribute_and_end_span,
+     span_ets_crash].
 
 init_per_suite(Config) ->
     application:load(opentelemetry),
@@ -41,6 +42,16 @@ init_per_testcase(storage_size, Config) ->
                                                                             exporter => {otel_exporter_pid, self()}}}]),
     {ok, _} = application:ensure_all_started(opentelemetry),
 
+    Config;
+init_per_testcase(span_ets_crash, Config) ->
+    %% long sweeper interval and ttl so the sweeper doesn't interfere
+    application:set_env(opentelemetry, sweeper, #{interval => 60000,
+                                                  strategy => drop,
+                                                  span_ttl => 60000}),
+    application:set_env(opentelemetry, tracer, otel_tracer_default),
+    application:set_env(opentelemetry, processors, [{otel_batch_processor, #{scheduled_delay_ms => 1,
+                                                                             exporter => {otel_exporter_pid, self()}}}]),
+    {ok, _} = application:ensure_all_started(opentelemetry),
     Config;
 init_per_testcase(Type, Config) ->
     application:set_env(opentelemetry, sweeper, #{interval => 250,
@@ -182,4 +193,55 @@ failed_attribute_and_end_span(_Config) ->
             ?assertMatch(ST when is_integer(ST), S#span.end_time)
     after
       1000 -> ct:fail("Do not received any message after 1s")
+    end.
+
+%% Verify that in-flight spans survive a crash of the `otel_span_ets'
+span_ets_crash(_Config) ->
+    SpanCtx1 = ?start_span(<<"crash-test-span-1">>),
+    SpanCtx2 = ?start_span(<<"crash-test-span-2">>),
+
+    ?assertMatch([_], ets:lookup(?SPAN_TAB, SpanCtx1#span_ctx.span_id)),
+    ?assertMatch([_], ets:lookup(?SPAN_TAB, SpanCtx2#span_ctx.span_id)),
+    SizeBefore = ets:info(?SPAN_TAB, size),
+
+    %% the table is owned by the supervisor, not the gen_server
+    SupPid = whereis(otel_span_sup),
+    ?assertEqual(SupPid, ets:info(?SPAN_TAB, owner)),
+
+    OldPid = span_ets_pid(),
+    exit(OldPid, kill),
+
+    ?UNTIL(begin
+               NewPid = span_ets_pid(),
+               is_pid(NewPid) andalso NewPid =/= OldPid
+           end),
+
+    %% the table and its spans survived the crash
+    ?assertEqual(SupPid, ets:info(?SPAN_TAB, owner)),
+    ?assertEqual(SizeBefore, ets:info(?SPAN_TAB, size)),
+    ?assertMatch([#span{name = <<"crash-test-span-1">>}],
+                 ets:lookup(?SPAN_TAB, SpanCtx1#span_ctx.span_id)),
+    ?assertMatch([#span{name = <<"crash-test-span-2">>}],
+                 ets:lookup(?SPAN_TAB, SpanCtx2#span_ctx.span_id)),
+
+    %% spans started before the crash can still be ended and exported
+    otel_span:end_span(SpanCtx1),
+    receive
+        {span, #span{name = <<"crash-test-span-1">>}} ->
+            ok
+    after
+        1000 -> ct:fail("span started before the crash was not exported")
+    end,
+    otel_span:end_span(SpanCtx2),
+    receive
+        {span, #span{name = <<"crash-test-span-2">>}} ->
+            ok
+    after
+        1000 -> ct:fail("span started before the crash was not exported")
+    end.
+
+span_ets_pid() ->
+    case lists:keyfind(otel_span_ets, 1, supervisor:which_children(otel_span_sup)) of
+        {otel_span_ets, Pid, _, _} -> Pid;
+        false -> undefined
     end.
