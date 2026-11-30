@@ -47,6 +47,7 @@
 -record(state, {}).
 
 start_link(Opts) ->
+    ok = maybe_create_table(),
     gen_server:start_link(?MODULE, Opts, []).
 
 %% @doc Start a span and insert into the active span ets table.
@@ -178,6 +179,17 @@ update_name(_, _) ->
 
 %%
 
+maybe_create_table() ->
+    case ets:info(?SPAN_TAB, name) of
+        undefined ->
+            _ = ets:new(?SPAN_TAB, [named_table, public,
+                                    {write_concurrency, true},
+                                    {keypos, #span.span_id}]),
+            ok;
+        _ ->
+            ok
+    end.
+
 storage_insert(undefined) ->
     true;
 storage_insert(Span) ->
@@ -189,17 +201,6 @@ storage_insert(Span) ->
     end.
 
 init(_Opts) ->
-    %% ets table is required for other parts to not crash so we create
-    %% it in init and not in a handle_continue or whatever else
-    case ets:info(?SPAN_TAB, name) of
-        undefined ->
-            ets:new(?SPAN_TAB, [named_table, public,
-                                {write_concurrency, true},
-                                {keypos, #span.span_id}]);
-        _ ->
-            ok
-    end,
-
     {ok, #state{}}.
 
 handle_call(_Msg, _From, State) ->
